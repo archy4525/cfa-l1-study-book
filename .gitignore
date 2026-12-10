@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.env
+.streamlit/secrets.toml
+cfa_study_notes.json
+cfa_study_notes.json.tmp
