@@ -39,6 +39,7 @@ def init() -> None:
     st.session_state.setdefault("chat_by_chapter", {})
     st.session_state.setdefault("chart_cache", {})
     st.session_state.setdefault("chat_drawer_open", True)
+    st.session_state.setdefault("notes_drawer_open", False)
 
 
 def record() -> dict:
@@ -394,7 +395,7 @@ def save_note(content: str, chapter_id: str, chapter_title: str) -> None:
         },
     )
     persist()
-    st.toast("已存到重點筆記")
+    st.session_state.jump_notice = "已存到重點筆記（點下方「📝 筆記」或頁頂「📝 重點筆記」即可查看）"
 
 
 def sidebar() -> None:
@@ -465,64 +466,120 @@ def ask_chapter(book: dict, chapter: dict, ask: str) -> None:
 def render_sticky_chat(book: dict, chapter: dict) -> None:
     cid = chapter["id"]
     history = st.session_state.chat_by_chapter.setdefault(cid, [])
+    notes = record().get("notes") or []
 
     with st.container(key="study_chat_dock"):
-        if history:
-            bar_left, bar_right = st.columns([4, 1], vertical_alignment="center")
-            bar_left.caption(f"本章對話紀錄（{len(history)} 則）")
-            toggle_label = "收合回覆" if st.session_state.chat_drawer_open else "展開回覆"
-            if bar_right.button(toggle_label, key=f"toggle-drawer-{cid}", width="stretch"):
-                st.session_state.chat_drawer_open = not st.session_state.chat_drawer_open
+        if history or notes:
+            if history:
+                bar_left, bar_mid, bar_right = st.columns([3.4, 1.1, 1.1], vertical_alignment="center")
+                bar_left.caption(f"本章對話紀錄（{len(history)} 則）")
+                toggle_label = "收合回覆" if st.session_state.chat_drawer_open else "展開回覆"
+                if bar_mid.button(toggle_label, key=f"toggle-drawer-{cid}", width="stretch"):
+                    st.session_state.chat_drawer_open = not st.session_state.chat_drawer_open
+                    if st.session_state.chat_drawer_open:
+                        st.session_state.notes_drawer_open = False
+                    st.rerun()
+            else:
+                bar_left, bar_right = st.columns([4.5, 1.1], vertical_alignment="center")
+                bar_left.caption(f"{chapter['title']} · 隨身助教")
+
+            notes_btn_label = (
+                f"收合筆記（{len(notes)}）"
+                if st.session_state.notes_drawer_open
+                else f"📝 筆記（{len(notes)}）"
+            )
+            if bar_right.button(notes_btn_label, key=f"toggle-notes-{cid}", width="stretch"):
+                st.session_state.notes_drawer_open = not st.session_state.notes_drawer_open
+                if st.session_state.notes_drawer_open:
+                    st.session_state.chat_drawer_open = False
                 st.rerun()
 
-            if st.session_state.chat_drawer_open:
-                with st.container(height=280):
-                    for index, row in enumerate(history):
-                        st.markdown(f"**你：** {row['ask']}")
-                        body, brief = study_engine.split_chart_answer(row["answer"])
-                        if body:
-                            st.write(body)
-                        with st.expander("圖形描述", expanded=False):
-                            if brief:
-                                st.markdown(f"**{study_engine.CHART_BRIEF_MARKER}**")
-                                st.write(brief)
-                            else:
-                                st.caption("此回覆沒有【圖表描述】；仍可依問答結論生成輔助圖。")
-                            chart_key = chart_cache_key(cid, row["ask"], row["answer"])
-                            chart = st.session_state.chart_cache.get(chart_key) or {}
-                            has_code = bool(chart.get("code"))
-                            has_error = bool(chart.get("error"))
-                            if has_error:
-                                st.caption(f"圖表生成失敗：{chart['error']}")
-                            if has_code and not has_error:
-                                render_chart_result(chart)
-                                has_error = bool(chart.get("error"))
-                            if has_code and not chart.get("error"):
-                                tweak = st.text_input(
-                                    "微調說明",
-                                    key=f"tweak-{cid}-{index}",
-                                    placeholder="例如：把 ATC 加上去／曲線斜率區分清楚",
-                                )
-                                fix_left, fix_right = st.columns(2)
-                                if fix_left.button("🔄 修正重畫", key=f"rechart-{cid}-{index}"):
-                                    revise_chart(chapter, row["ask"], row["answer"], tweak.strip())
-                                    st.rerun()
-                                if fix_right.button("🔄 重新生成圖表", key=f"regen-{cid}-{index}"):
-                                    build_chart(chapter, row["ask"], row["answer"], force=True)
-                                    st.rerun()
-                            else:
-                                label = "🔄 重新生成圖表" if has_error else "📊 生成輔助圖表"
-                                if st.button(label, key=f"chart-{cid}-{index}"):
-                                    build_chart(chapter, row["ask"], row["answer"], force=bool(has_error))
-                                    st.rerun()
-                        if st.button("★ 存為重點筆記", key=f"note-{cid}-{index}"):
-                            save_note(
-                                f"問：{row['ask']}\n\n{row['answer']}",
-                                cid,
-                                chapter.get("title", ""),
-                            )
-                        if index + 1 < len(history):
+        if st.session_state.notes_drawer_open:
+            with st.container(height=280):
+                top_l, top_r = st.columns([3, 1.2], vertical_alignment="center")
+                scope = top_l.radio(
+                    "篩選筆記",
+                    ("只看本章", "全部筆記"),
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    key=f"dock-notes-scope-{cid}",
+                )
+                top_r.download_button(
+                    "⬇ 匯出筆記 MD",
+                    data=study_engine.notes_markdown(notes).encode("utf-8"),
+                    file_name="cfa_study_notes.md",
+                    mime="text/markdown",
+                    key=f"dock-notes-dl-{cid}",
+                    width="stretch",
+                )
+                shown_notes = [
+                    n for n in notes
+                    if scope == "全部筆記" or n.get("chapter_id") == cid
+                ]
+                if not shown_notes:
+                    st.caption("目前這裡還沒有筆記；提問後按「★ 存為重點筆記」就會出現在這裡。")
+                else:
+                    for n_idx, note in enumerate(shown_notes):
+                        st.markdown(f"**{note.get('chapter_title', '')}**　`{note.get('created_at', '')}`")
+                        st.write(note.get("content") or "")
+                        if st.button("刪除這則", key=f"dock-note-del-{cid}-{n_idx}"):
+                            record()["notes"] = [
+                                n for n in notes if n.get("note_id") != note.get("note_id")
+                            ]
+                            persist()
+                            st.rerun()
+                        if n_idx + 1 < len(shown_notes):
                             st.divider()
+
+        if history and st.session_state.chat_drawer_open:
+            with st.container(height=300):
+                for index, row in enumerate(history):
+                    st.markdown(f"**你：** {row['ask']}")
+                    body, brief = study_engine.split_chart_answer(row["answer"])
+                    if body:
+                        st.write(body)
+                    with st.expander("圖形描述", expanded=False):
+                        if brief:
+                            st.markdown(f"**{study_engine.CHART_BRIEF_MARKER}**")
+                            st.write(brief)
+                        else:
+                            st.caption("此回覆沒有【圖表描述】；仍可依問答結論生成輔助圖。")
+                        chart_key = chart_cache_key(cid, row["ask"], row["answer"])
+                        chart = st.session_state.chart_cache.get(chart_key) or {}
+                        has_code = bool(chart.get("code"))
+                        has_error = bool(chart.get("error"))
+                        if has_error:
+                            st.caption(f"圖表生成失敗：{chart['error']}")
+                        if has_code and not has_error:
+                            render_chart_result(chart)
+                            has_error = bool(chart.get("error"))
+                        if has_code and not chart.get("error"):
+                            tweak = st.text_input(
+                                "微調說明",
+                                key=f"tweak-{cid}-{index}",
+                                placeholder="例如：把 ATC 加上去／曲線斜率區分清楚",
+                            )
+                            fix_left, fix_right = st.columns(2)
+                            if fix_left.button("🔄 修正重畫", key=f"rechart-{cid}-{index}"):
+                                revise_chart(chapter, row["ask"], row["answer"], tweak.strip())
+                                st.rerun()
+                            if fix_right.button("🔄 重新生成圖表", key=f"regen-{cid}-{index}"):
+                                build_chart(chapter, row["ask"], row["answer"], force=True)
+                                st.rerun()
+                        else:
+                            label = "🔄 重新生成圖表" if has_error else "📊 生成輔助圖表"
+                            if st.button(label, key=f"chart-{cid}-{index}"):
+                                build_chart(chapter, row["ask"], row["answer"], force=bool(has_error))
+                                st.rerun()
+                    if st.button("★ 存為重點筆記", key=f"note-{cid}-{index}"):
+                        save_note(
+                            f"問：{row['ask']}\n\n{row['answer']}",
+                            cid,
+                            chapter.get("title", ""),
+                        )
+                        st.rerun()
+                    if index + 1 < len(history):
+                        st.divider()
 
         if st.session_state.study_error:
             st.error(st.session_state.study_error)
@@ -532,6 +589,7 @@ def render_sticky_chat(book: dict, chapter: dict) -> None:
             key=f"chat-input-{cid}",
         )
         if prompt and prompt.strip():
+            st.session_state.notes_drawer_open = False
             ask_chapter(book, chapter, prompt.strip())
             st.rerun()
 
@@ -610,6 +668,9 @@ def tab_search(book: dict) -> None:
 
 def tab_notes(book: dict) -> None:
     st.subheader("重點筆記與備份")
+    st.caption(
+        "提醒：Streamlit Cloud 主機重啟或休眠喚醒後會清空伺服器暫存檔；想長期保存請定期按下方「匯出筆記 Markdown」或「匯出完整紀錄 JSON」下載到電腦。"
+    )
     notes = record().get("notes") or []
     chapters = ["全部"] + [c["title"] for c in book["chapters"]]
     picked = st.selectbox("依科目篩選", chapters, key="notes_filter")
@@ -688,7 +749,9 @@ def main() -> None:
     notice = st.session_state.pop("jump_notice", "")
     if notice:
         st.toast(notice)
-    tab_read, tab_find, tab_memo = st.tabs(("📖 講義閱讀", "🔎 全書搜尋", "📝 重點筆記"))
+    notes_count = len(record().get("notes") or [])
+    memo_tab_label = f"📝 重點筆記（{notes_count}）" if notes_count else "📝 重點筆記"
+    tab_read, tab_find, tab_memo = st.tabs(("📖 講義閱讀", "🔎 全書搜尋", memo_tab_label))
     with tab_read:
         tab_reader(book)
     with tab_find:

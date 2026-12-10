@@ -192,6 +192,7 @@ def study_chat_messages(context: str, history: list[dict], ask: str) -> list[dic
     system = (
         "你是 CFA Level I 講義隨身白話助教。請緊扣使用者目前正在閱讀的講義段落與該頁原文來解答，"
         "不要憑空編造講義裡沒出現的考綱規則；若使用者問延伸直覺或白話比喻，可以舉簡短生活例子幫助理解，但關鍵 CFA 英文專有名詞要保留。"
+        "若使用者從 PDF 複製貼上的公式略有壓平（例如 EAR =(1 +im)m−1 實為 EAR = (1 + i/m)^m - 1），請直接對照講義原文正確解讀公式並解答。"
         "公式用 $...$ 表示。"
         + chart_hint
     )

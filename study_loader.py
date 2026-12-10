@@ -265,6 +265,317 @@ def chapter_safe_margin(
         doc.close()
 
 
+def _build_selectable_lines(page: fitz.Page, clip: fitz.Rect) -> list[list[dict]]:
+    """Reconstruct reading-order lines with fraction bars (/) and superscripts (^) for clean copying."""
+    cw = float(clip.width)
+    raw_spans: list[dict] = []
+    text_dict = page.get_text("dict", clip=clip)
+    for block in text_dict.get("blocks") or []:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines") or []:
+            for span in line.get("spans") or []:
+                raw = span.get("text") or ""
+                if not raw.strip():
+                    continue
+                x0, y0, x1, y1 = span.get("bbox") or (0, 0, 0, 0)
+                if x1 <= clip.x0 or x0 >= clip.x1 or y1 <= clip.y0 or y0 >= clip.y1:
+                    continue
+                raw_spans.append(
+                    {
+                        "id": len(raw_spans),
+                        "text": raw,
+                        "x0": float(x0),
+                        "y0": float(y0),
+                        "x1": float(x1),
+                        "y1": float(y1),
+                        "size": float(span.get("size") or 10.0),
+                        "pre": "",
+                        "post": "",
+                        "gap": False,
+                        "synthetic": False,
+                    }
+                )
+
+    if not raw_spans:
+        return []
+
+    # 1. Detect LaTeX horizontal fraction bars from vector drawings.
+    bars: list[tuple[float, float, float]] = []
+    for d in page.get_drawings() or []:
+        rect = d.get("rect")
+        if not rect:
+            continue
+        bw = float(rect.width)
+        bh = float(rect.height)
+        if bw < 3.5 or bw > cw * 0.55 or bh > 2.4:
+            continue
+        bx0, by0, bx1, by1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+        if bx1 <= clip.x0 or bx0 >= clip.x1 or by1 <= clip.y0 or by0 >= clip.y1:
+            continue
+        bars.append((bx0, (by0 + by1) / 2.0, bx1))
+    bars.sort(key=lambda b: b[2] - b[0])
+
+    used_ids: set[int] = set()
+    items: list[dict] = []
+
+    for bx0, by, bx1 in bars:
+        bw = bx1 - bx0
+        num: list[dict] = []
+        den: list[dict] = []
+        for s in raw_spans:
+            if s["id"] in used_ids:
+                continue
+            sw = s["x1"] - s["x0"]
+            if sw > bw + 18.0:
+                continue
+            cx = (s["x0"] + s["x1"]) / 2.0
+            if cx < bx0 - 3.5 or cx > bx1 + 3.5:
+                continue
+            if -2.5 <= (by - s["y1"]) <= 12.0 and s["y0"] < by:
+                num.append(s)
+            elif -2.5 <= (s["y0"] - by) <= 12.0 and s["y1"] > by:
+                den.append(s)
+        if not num or not den or len(num) > 12 or len(den) > 12:
+            continue
+
+        num.sort(key=lambda s: (s["x0"], s["y0"]))
+        den.sort(key=lambda s: (s["x0"], s["y0"]))
+        for s in num + den:
+            used_ids.add(s["id"])
+
+        num_txt = "".join(s["text"] for s in num).strip()
+        den_txt = "".join(s["text"] for s in den).strip()
+        if re.search(r"[+\-−×·\s]", num_txt):
+            num[0]["pre"] = "(" + num[0]["pre"]
+            num[-1]["post"] = num[-1]["post"] + ")"
+        if re.search(r"[+\-−×·\s]", den_txt):
+            den[0]["pre"] = "(" + den[0]["pre"]
+            den[-1]["post"] = den[-1]["post"] + ")"
+
+        slash = {
+            "id": -1,
+            "text": "/",
+            "x0": bx0,
+            "y0": by - 2.0,
+            "x1": bx1,
+            "y1": by + 2.0,
+            "size": 8.0,
+            "pre": "",
+            "post": "",
+            "gap": False,
+            "synthetic": True,
+        }
+        group_spans = num + [slash] + den
+        items.append(
+            {
+                "kind": "frac",
+                "x0": min(bx0, *(s["x0"] for s in num + den)),
+                "x1": max(bx1, *(s["x1"] for s in num + den)),
+                "y0": min(s["y0"] for s in num),
+                "y1": max(s["y1"] for s in den),
+                "y_mid": by,
+                "size": max(s["size"] for s in num + den),
+                "spans": group_spans,
+            }
+        )
+
+    for s in raw_spans:
+        if s["id"] in used_ids:
+            continue
+        items.append(
+            {
+                "kind": "span",
+                "x0": s["x0"],
+                "x1": s["x1"],
+                "y0": s["y0"],
+                "y1": s["y1"],
+                "y_mid": (s["y0"] + s["y1"]) / 2.0,
+                "size": s["size"],
+                "spans": [s],
+            }
+        )
+
+    # 2. Cluster items into visual lines in two passes:
+    #    Pass 1 anchors baselines on normal-sized spans & fractions;
+    #    Pass 2 snaps smaller superscripts/subscripts onto their parent line (or creates standalone caption lines).
+    sizes = sorted(it["size"] for it in items if it["kind"] == "span")
+    median_sz = sizes[len(sizes) // 2] if sizes else 10.0
+    small_cutoff = median_sz * 0.86
+
+    primary = sorted(
+        [it for it in items if it["kind"] == "frac" or it["size"] >= small_cutoff],
+        key=lambda it: (it["y_mid"], it["x0"]),
+    )
+    secondary = sorted(
+        [it for it in items if it["kind"] == "span" and it["size"] < small_cutoff],
+        key=lambda it: (it["y_mid"], it["x0"]),
+    )
+
+    lines: list[dict] = []
+
+    def add_to_line(it: dict, allow_script: bool) -> None:
+        it_h = max(1.0, it["y1"] - it["y0"])
+        best_line = None
+        best_dist = 1e9
+        for ln in lines:
+            ln_h = max(1.0, ln["y1"] - ln["y0"])
+            overlap = min(it["y1"], ln["y1"]) - max(it["y0"], ln["y0"])
+            dist = abs(it["y_mid"] - ln["y_mid"])
+            base_sz = ln["base_size"]
+            same = False
+            if overlap >= 0.35 * min(it_h, ln_h) and dist <= max(base_sz * 0.95, 10.5):
+                same = True
+            elif (
+                (it["kind"] == "frac" or ln["has_tall"])
+                and (ln["y0"] <= it["y_mid"] <= ln["y1"])
+                and dist <= max(ln_h * 0.55, base_sz * 1.4)
+            ):
+                same = True
+            elif (
+                allow_script
+                and it["size"] <= base_sz * 0.86
+                and ln["y0"] - it["size"] <= it["y0"] <= ln["y1"]
+                and it["y1"] >= ln["y0"] - 3.0
+                and dist <= max(ln_h * 0.65, base_sz * 1.1)
+            ):
+                same = True
+            if same and dist < best_dist:
+                best_dist = dist
+                best_line = ln
+
+        if best_line is None:
+            lines.append(
+                {
+                    "y0": it["y0"],
+                    "y1": it["y1"],
+                    "y_mid": it["y_mid"],
+                    "base_size": it["size"],
+                    "has_tall": it["kind"] == "frac" or it_h >= max(it["size"] * 1.75, 18.0),
+                    "items": [it],
+                }
+            )
+        else:
+            best_line["items"].append(it)
+            if not allow_script or it["size"] >= best_line["base_size"] * 0.86:
+                best_line["y0"] = min(best_line["y0"], it["y0"])
+                best_line["y1"] = max(best_line["y1"], it["y1"])
+                if it["size"] > best_line["base_size"]:
+                    best_line["base_size"] = it["size"]
+                if it["kind"] == "frac" or it_h >= max(best_line["base_size"] * 1.75, 18.0):
+                    best_line["has_tall"] = True
+                anchors = [
+                    x["y_mid"]
+                    for x in best_line["items"]
+                    if x["kind"] == "frac" or x["size"] >= best_line["base_size"] * 0.86
+                ]
+                if anchors:
+                    best_line["y_mid"] = sum(anchors) / len(anchors)
+
+    for it in primary:
+        add_to_line(it, allow_script=False)
+
+    # Merge top-anchored TeX extensible delimiter lines (e.g. tall "( )", "[ ]", "∑") into the equation line below.
+    lines.sort(key=lambda ln: ln["y_mid"])
+    ext_chars = set("()[]{}|⟨⟩∑∏∫√")
+    merged_lines: list[dict] = []
+    idx = 0
+    while idx < len(lines):
+        ln = lines[idx]
+        ln_chars = "".join(s["text"].strip() for it in ln["items"] for s in it["spans"])
+        if (
+            idx + 1 < len(lines)
+            and ln_chars
+            and all(ch in ext_chars for ch in ln_chars)
+            and ln["y1"] >= lines[idx + 1]["y0"] - 6.0
+            and (lines[idx + 1]["has_tall"] or (lines[idx + 1]["y1"] - lines[idx + 1]["y0"]) >= 16.0)
+        ):
+            nxt = lines[idx + 1]
+            for it in ln["items"]:
+                it["y1"] = max(it["y1"], nxt["y1"])
+                for s in it["spans"]:
+                    s["y1"] = max(s["y1"], nxt["y1"])
+                nxt["items"].append(it)
+            nxt["y0"] = min(nxt["y0"], ln["y0"])
+            nxt["has_tall"] = True
+            idx += 1
+            continue
+        merged_lines.append(ln)
+        idx += 1
+    lines = merged_lines
+
+    for it in secondary:
+        add_to_line(it, allow_script=True)
+
+    lines.sort(key=lambda ln: ln["y_mid"])
+
+    # 3. Sort each visual line left-to-right, detect superscripts (^), and mark spacing gaps.
+    ordered_lines: list[list[dict]] = []
+    for ln in lines:
+        ln_items = sorted(ln["items"], key=lambda it: (it["x0"], it["y0"]))
+        base_sz = ln["base_size"]
+        line_mid = ln["y_mid"]
+
+        sup_group: list[dict] = []
+
+        def flush_sup() -> None:
+            if not sup_group:
+                return
+            combined = "".join(s["text"] for s in sup_group).strip()
+            if combined:
+                if re.search(r"[/+\-−×·\s]", combined):
+                    sup_group[0]["pre"] = "^(" + sup_group[0]["pre"]
+                    sup_group[-1]["post"] = sup_group[-1]["post"] + ")"
+                else:
+                    sup_group[0]["pre"] = "^" + sup_group[0]["pre"]
+            sup_group.clear()
+
+        last_base: dict | None = None
+        prev_item: dict | None = None
+        flat_spans: list[dict] = []
+
+        for it in ln_items:
+            is_sup = False
+            if (
+                it["kind"] == "span"
+                and last_base is not None
+                and prev_item is not None
+                and it["size"] <= base_sz * 0.84
+                and -3.5 <= (it["x0"] - prev_item["x1"]) <= 10.0
+                and it["y_mid"] < line_mid - base_sz * 0.20
+                and it["y1"] < max(last_base["y1"], line_mid + base_sz * 0.35) - 1.8
+            ):
+                is_sup = True
+
+            if is_sup:
+                sup_group.extend(it["spans"])
+            else:
+                flush_sup()
+                if it["kind"] == "frac" or it["size"] >= base_sz * 0.84:
+                    last_base = it
+
+            if flat_spans and not is_sup:
+                prev_s = flat_spans[-1]
+                cur_s = it["spans"][0]
+                if (
+                    not prev_s["synthetic"]
+                    and not cur_s["synthetic"]
+                    and not prev_s["text"].endswith(" ")
+                    and not cur_s["text"].startswith(" ")
+                    and (it["x0"] - prev_item["x1"]) > max(1.8, base_sz * 0.22)
+                ):
+                    cur_s["gap"] = True
+
+            flat_spans.extend(it["spans"])
+            prev_item = it
+
+        flush_sup()
+        if flat_spans:
+            ordered_lines.append(flat_spans)
+
+    return ordered_lines
+
+
 def render_page_selectable_html(
     page_num: int,
     zoom: float = 2.4,
@@ -285,33 +596,36 @@ def render_page_selectable_html(
         ch = float(clip.height)
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
         b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
-        text_dict = page.get_text("dict", clip=clip)
+        ordered_lines = _build_selectable_lines(page, clip)
     finally:
         doc.close()
 
     spans_html: list[str] = []
-    for block in text_dict.get("blocks") or []:
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines") or []:
-            line_spans = []
-            for span in line.get("spans") or []:
-                raw = span.get("text") or ""
-                if not raw.strip():
-                    continue
-                x0, y0, x1, y1 = span.get("bbox") or (0, 0, 0, 0)
-                left = max(0.0, min(100.0, ((x0 - clip.x0) / cw) * 100.0))
-                top = max(0.0, min(100.0, ((y0 - clip.y0) / ch) * 100.0))
-                width = max(0.2, ((x1 - x0) / cw) * 100.0)
-                height = max(0.5, ((y1 - y0) / ch) * 100.0)
-                fs_cqw = max(0.6, (float(span.get("size") or 10.0) / cw) * 100.0)
-                line_spans.append(
-                    f'<span class="t" style="left:{left:.3f}%;top:{top:.3f}%;'
-                    f'width:{width:.3f}%;height:{height:.3f}%;font-size:{fs_cqw:.3f}cqw;">'
-                    f"{html.escape(raw)}</span>"
-                )
-            if line_spans:
-                spans_html.append("".join(line_spans) + "\n")
+    for line_idx, line_spans in enumerate(ordered_lines):
+        row_parts: list[str] = []
+        for span in line_spans:
+            left = max(0.0, min(100.0, ((span["x0"] - clip.x0) / cw) * 100.0))
+            top = max(0.0, min(100.0, ((span["y0"] - clip.y0) / ch) * 100.0))
+            width = max(0.2, ((span["x1"] - span["x0"]) / cw) * 100.0)
+            height = max(0.5, ((span["y1"] - span["y0"]) / ch) * 100.0)
+            fs_cqw = max(0.55, (float(span["size"]) / cw) * 100.0)
+            attrs = [
+                'class="t"',
+                f'data-line="{line_idx}"',
+                f'data-w="{width:.3f}"',
+            ]
+            if span["pre"]:
+                attrs.append(f'data-pre="{html.escape(span["pre"], quote=True)}"')
+            if span["post"]:
+                attrs.append(f'data-post="{html.escape(span["post"], quote=True)}"')
+            if span["gap"]:
+                attrs.append('data-gap="1"')
+            style = f"left:{left:.3f}%;top:{top:.3f}%;height:{height:.3f}%;font-size:{fs_cqw:.3f}cqw;"
+            row_parts.append(
+                f'<span {" ".join(attrs)} style="{style}">{html.escape(span["text"])}</span>'
+            )
+        if row_parts:
+            spans_html.append("".join(row_parts) + "\n")
 
     est_height = int(max_width_px * (ch / cw)) + 16
     doc_html = f"""<!doctype html>
@@ -364,7 +678,10 @@ def render_page_selectable_html(
     position: absolute;
     inset: 0;
     overflow: hidden;
-    line-height: 1;
+    line-height: 1.05;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
   }}
   .text-layer .t {{
     position: absolute;
@@ -386,19 +703,77 @@ def render_page_selectable_html(
   <div class="page-wrap" id="pw">
     <div class="page-badge">p.{page_num}</div>
     <img id="pg" src="data:image/png;base64,{b64}" alt="Page {page_num}" />
-    <div class="text-layer">{"".join(spans_html)}</div>
+    <div class="text-layer" id="tl">{"".join(spans_html)}</div>
   </div>
   <script>
     (function () {{
       const wrap = document.getElementById("pw");
       const img = document.getElementById("pg");
+      const tl = document.getElementById("tl");
+
+      const alignSpans = () => {{
+        if (!wrap || !tl) return;
+        const w = wrap.getBoundingClientRect().width;
+        if (w < 50) return;
+        const spans = tl.querySelectorAll(".t[data-w]");
+        for (const el of spans) {{
+          el.style.transform = "";
+          const nat = el.getBoundingClientRect().width;
+          const target = w * (parseFloat(el.dataset.w || "0") / 100);
+          if (nat > 0.5 && target > 0.5) {{
+            const ratio = Math.max(0.45, Math.min(2.2, target / nat));
+            el.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
+          }}
+        }}
+      }};
+
       const fit = () => {{
         if (!wrap) return;
         const h = Math.ceil(wrap.getBoundingClientRect().height) + 8;
         try {{
           if (window.frameElement && h > 100) window.frameElement.style.height = h + "px";
         }} catch (e) {{}}
+        alignSpans();
       }};
+
+      // Smart copy: preserves partial selections while restoring fractions (/), superscripts (^), and clean line breaks.
+      document.addEventListener("copy", (e) => {{
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || !tl) return;
+        const parts = [];
+        let lastLine = null;
+        for (let r = 0; r < sel.rangeCount; r++) {{
+          const range = sel.getRangeAt(r);
+          const walker = document.createTreeWalker(tl, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {{
+            if (!range.intersectsNode(node)) continue;
+            const span = node.parentElement;
+            if (!span || !span.classList.contains("t")) continue;
+            const full = node.nodeValue || "";
+            const start = (node === range.startContainer) ? range.startOffset : 0;
+            const end = (node === range.endContainer) ? range.endOffset : full.length;
+            const slice = full.slice(start, end);
+            if (!slice) continue;
+            const lineId = span.dataset.line || "";
+            if (lastLine !== null && lineId !== lastLine) {{
+              parts.push("\\n");
+            }} else if (lastLine !== null && span.dataset.gap === "1" && start === 0) {{
+              parts.push(" ");
+            }}
+            if (start === 0 && span.dataset.pre) parts.push(span.dataset.pre);
+            parts.push(slice);
+            if (end === full.length && span.dataset.post) parts.push(span.dataset.post);
+            lastLine = lineId;
+          }}
+        }}
+        const cleaned = parts.join("").replace(/[ \\t]+\\n/g, "\\n").trim();
+        if (cleaned && e.clipboardData) {{
+          e.clipboardData.setData("text/plain", cleaned);
+          e.preventDefault();
+        }}
+      }});
+
       fit();
       if (img) img.addEventListener("load", fit);
       if (window.ResizeObserver && wrap) {{
@@ -406,7 +781,7 @@ def render_page_selectable_html(
       }}
       window.addEventListener("load", fit);
       window.addEventListener("resize", fit);
-      setTimeout(fit, 120);
+      setTimeout(fit, 140);
     }})();
   </script>
 </body>
