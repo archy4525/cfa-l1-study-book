@@ -181,14 +181,24 @@ def split_chart_answer(answer: str) -> tuple[str, str]:
     return head.strip(), tail.strip()[:900]
 
 
-def study_chat_messages(context: str, history: list[dict], ask: str) -> list[dict]:
+def study_chat_messages(
+    context: str,
+    history: list[dict],
+    ask: str,
+    include_chart: bool = False,
+) -> list[dict]:
     prior = history[-3:]
     prior_text = "\n".join(f"問：{row['ask']}\n答：{row['answer'][:400]}" for row in prior) or "（本頁尚未追問）"
-    chart_hint = (
-        "本程式會在你回覆下方提供「圖形描述」與「生成輔助圖表」：使用者點開並按下後，會依你寫的圖表描述嚴謹製圖。"
-        "若畫圖能讓這個觀念更好懂，在回覆結尾另起一行寫【圖表描述】，用簡短條列寫圖類型、橫軸、縱軸、要畫什麼、關鍵曲線或數值；"
-        "不要寫程式碼、不要寫 import。不需要圖就不要加【圖表描述】。"
-    )
+    if include_chart:
+        chart_hint = (
+            "本程式會在你回覆下方提供「圖形描述」與「生成輔助圖表」：使用者點開並按下後，會依你寫的圖表描述嚴謹製圖。"
+            "若畫圖能讓這個觀念更好懂，在回覆結尾另起一行寫【圖表描述】，用簡短條列寫圖類型、橫軸、縱軸、要畫什麼、關鍵曲線或數值；"
+            "不要寫程式碼、不要寫 import。不需要圖就不要加【圖表描述】。"
+        )
+        dynamic_tail = "若適合畫圖，結尾可加【圖表描述】。"
+    else:
+        chart_hint = "本次回覆不要附加【圖表描述】，也不要輸出繪圖程式碼。"
+        dynamic_tail = "只需直接給文字解答，不要加【圖表描述】。"
     system = (
         "你是 CFA Level I 講義隨身白話助教。請緊扣使用者目前正在閱讀的講義段落與該頁原文來解答，"
         "不要憑空編造講義裡沒出現的考綱規則；若使用者問延伸直覺或白話比喻，可以舉簡短生活例子幫助理解，但關鍵 CFA 英文專有名詞要保留。"
@@ -200,7 +210,7 @@ def study_chat_messages(context: str, history: list[dict], ask: str) -> list[dic
         f"最近追問：\n{prior_text}\n\n"
         f"使用者現在問：{ask}\n"
         "請用繁體中文直接回答，重點清楚、白話好懂（正文約 150 到 320 字，遇到公式推導或比較表可適度條列）。"
-        "若適合畫圖，結尾可加【圖表描述】。"
+        + dynamic_tail
     )
     return [
         {"role": "system", "content": system},

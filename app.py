@@ -40,6 +40,7 @@ def init() -> None:
     st.session_state.setdefault("chart_cache", {})
     st.session_state.setdefault("chat_drawer_open", True)
     st.session_state.setdefault("notes_drawer_open", False)
+    st.session_state.setdefault("enable_chart_ui", False)
 
 
 def record() -> dict:
@@ -434,6 +435,12 @@ def sidebar() -> None:
             step=0.3,
             key="pdf_zoom",
         )
+        st.divider()
+        st.toggle(
+            "問答附帶圖形描述與製圖",
+            key="enable_chart_ui",
+            help="預設關閉以加快回覆；開啟後問答會附上「圖形描述」與輔助製圖功能。",
+        )
         if st.session_state.study_error:
             st.error(st.session_state.study_error)
 
@@ -448,10 +455,16 @@ def ask_chapter(book: dict, chapter: dict, ask: str) -> None:
     context = study_loader.chapter_context(book, chapter, ask.strip())
     clear_error()
     st.session_state.chat_drawer_open = True
+    include_chart = bool(st.session_state.get("enable_chart_ui", False))
     try:
         with st.spinner("DeepSeek 助教解答中"):
             stream = call_chat(
-                study_engine.study_chat_messages(context, history, ask.strip()),
+                study_engine.study_chat_messages(
+                    context,
+                    history,
+                    ask.strip(),
+                    include_chart=include_chart,
+                ),
                 stream=True,
             )
             answer = consume_stream(stream).strip()
@@ -538,39 +551,40 @@ def render_sticky_chat(book: dict, chapter: dict) -> None:
                     body, brief = study_engine.split_chart_answer(row["answer"])
                     if body:
                         st.write(body)
-                    with st.expander("圖形描述", expanded=False):
-                        if brief:
-                            st.markdown(f"**{study_engine.CHART_BRIEF_MARKER}**")
-                            st.write(brief)
-                        else:
-                            st.caption("此回覆沒有【圖表描述】；仍可依問答結論生成輔助圖。")
-                        chart_key = chart_cache_key(cid, row["ask"], row["answer"])
-                        chart = st.session_state.chart_cache.get(chart_key) or {}
-                        has_code = bool(chart.get("code"))
-                        has_error = bool(chart.get("error"))
-                        if has_error:
-                            st.caption(f"圖表生成失敗：{chart['error']}")
-                        if has_code and not has_error:
-                            render_chart_result(chart)
+                    if st.session_state.get("enable_chart_ui", False):
+                        with st.expander("圖形描述", expanded=False):
+                            if brief:
+                                st.markdown(f"**{study_engine.CHART_BRIEF_MARKER}**")
+                                st.write(brief)
+                            else:
+                                st.caption("此回覆沒有【圖表描述】；仍可依問答結論生成輔助圖。")
+                            chart_key = chart_cache_key(cid, row["ask"], row["answer"])
+                            chart = st.session_state.chart_cache.get(chart_key) or {}
+                            has_code = bool(chart.get("code"))
                             has_error = bool(chart.get("error"))
-                        if has_code and not chart.get("error"):
-                            tweak = st.text_input(
-                                "微調說明",
-                                key=f"tweak-{cid}-{index}",
-                                placeholder="例如：把 ATC 加上去／曲線斜率區分清楚",
-                            )
-                            fix_left, fix_right = st.columns(2)
-                            if fix_left.button("🔄 修正重畫", key=f"rechart-{cid}-{index}"):
-                                revise_chart(chapter, row["ask"], row["answer"], tweak.strip())
-                                st.rerun()
-                            if fix_right.button("🔄 重新生成圖表", key=f"regen-{cid}-{index}"):
-                                build_chart(chapter, row["ask"], row["answer"], force=True)
-                                st.rerun()
-                        else:
-                            label = "🔄 重新生成圖表" if has_error else "📊 生成輔助圖表"
-                            if st.button(label, key=f"chart-{cid}-{index}"):
-                                build_chart(chapter, row["ask"], row["answer"], force=bool(has_error))
-                                st.rerun()
+                            if has_error:
+                                st.caption(f"圖表生成失敗：{chart['error']}")
+                            if has_code and not has_error:
+                                render_chart_result(chart)
+                                has_error = bool(chart.get("error"))
+                            if has_code and not chart.get("error"):
+                                tweak = st.text_input(
+                                    "微調說明",
+                                    key=f"tweak-{cid}-{index}",
+                                    placeholder="例如：把 ATC 加上去／曲線斜率區分清楚",
+                                )
+                                fix_left, fix_right = st.columns(2)
+                                if fix_left.button("🔄 修正重畫", key=f"rechart-{cid}-{index}"):
+                                    revise_chart(chapter, row["ask"], row["answer"], tweak.strip())
+                                    st.rerun()
+                                if fix_right.button("🔄 重新生成圖表", key=f"regen-{cid}-{index}"):
+                                    build_chart(chapter, row["ask"], row["answer"], force=True)
+                                    st.rerun()
+                            else:
+                                label = "🔄 重新生成圖表" if has_error else "📊 生成輔助圖表"
+                                if st.button(label, key=f"chart-{cid}-{index}"):
+                                    build_chart(chapter, row["ask"], row["answer"], force=bool(has_error))
+                                    st.rerun()
                     if st.button("★ 存為重點筆記", key=f"note-{cid}-{index}"):
                         save_note(
                             f"問：{row['ask']}\n\n{row['answer']}",
